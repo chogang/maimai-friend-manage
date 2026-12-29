@@ -4,10 +4,10 @@
   const BASE_URL = 'https://maimaidx-eng.com/maimai-mobile/friend/';
   const CACHE_KEY = 'mm_fm_activity_cache_v1';
   const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-  const LIST_PAGE_DELAY_MS = 1000;
-  const DETAIL_DELAY_MS = 1300;
-  const BATCH_SIZE = 15;
-  const BATCH_COOLDOWN_MS = 4500;
+  const LIST_PAGE_DELAY_MS = 350;
+  const DETAIL_DELAY_MS = 400;
+  const BATCH_SIZE = 25;
+  const BATCH_COOLDOWN_MS = 2000;
   const RETRY_DELAY_MS = 2500;
   const MAX_CONSECUTIVE_ERRORS = 3;
 
@@ -657,7 +657,7 @@
     if (stopped) return;
     if (reqCount > 0 && reqCount % BATCH_SIZE === 0) {
       const prefix = progressLabel ? `${progressLabel} — ` : '';
-      setStatus(`${prefix}요청 제한 방지 대기 중... (4.5초)`, { showStop: true });
+      setStatus(`${prefix}요청 제한 방지 대기 중... (${BATCH_COOLDOWN_MS / 1000}초)`, { showStop: true });
       await sleep(BATCH_COOLDOWN_MS);
     } else if (delayMs > 0) {
       await sleep(delayMs);
@@ -736,7 +736,7 @@
         }
 
         for (let p = loadedPage + 1; p <= totalPages && !stopped; p++) {
-          await waitBeforeRequest(jitter(LIST_PAGE_DELAY_MS, 250), `친구 목록 (${loadedPage}/${totalPages} 페이지)`);
+          await waitBeforeRequest(jitter(LIST_PAGE_DELAY_MS, 150), `친구 목록 (${loadedPage}/${totalPages} 페이지)`);
           if (stopped) break;
 
           const resP = await fetch(`${BASE_URL}pages/?idx=${p}`, {
@@ -796,7 +796,7 @@
         if (f.loaded && !f.err) continue;
 
         await waitBeforeRequest(
-          reqCount > 0 ? jitter(DETAIL_DELAY_MS, 300) : 0,
+          reqCount > 0 ? jitter(DETAIL_DELAY_MS, 150) : 0,
           `활동 기록 조회 중... (${countDone()}/${friends.length}명)`
         );
         if (stopped) break;
