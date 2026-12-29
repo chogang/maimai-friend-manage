@@ -31,5 +31,5 @@ javascript:void((s=>{s.src='https://cdn.jsdelivr.net/gh/chogang/maimai-friend-ma
 
 ## 참고
 
-- jsDelivr CDN의 `@main` 경로는 저장소 업데이트 후 일정 시간 캐시될 수 있습니다. 즉시 최신 버전을 반영하려면 jsDelivr 캐시를 퍼지하거나 `@main` 대신 특정 커밋 해시/태그(`@v1.0.0` 등)를 지정하세요.
+- `friend-manager.js`가 `main` 브랜치에 푸시되면 GitHub Actions가 jsDelivr 캐시를 자동으로 퍼지합니다. 수동으로 즉시 갱신하려면 `https://purge.jsdelivr.net/gh/chogang/maimai-friend-manage@main/friend-manager.js`에 접속하거나 `@main` 대신 특정 커밋 해시/태그(`@v1.0.0` 등)를 지정하세요.
 - 이미 `ERROR CODE: 200001`로 접속이 잠긴 상태라면 브라우저에서 5~15분 정도 기다렸다가 `이어서 조회`를 눌러 남은 친구만 마저 불러올 수 있습니다.
