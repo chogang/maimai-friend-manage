@@ -2,6 +2,15 @@
   document.currentScript?.remove();
 
   const BASE_URL = 'https://maimaidx-eng.com/maimai-mobile/friend/';
+  const CACHE_KEY = 'mm_fm_activity_cache_v1';
+  const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+  const LIST_PAGE_DELAY_MS = 1000;
+  const DETAIL_DELAY_MS = 1300;
+  const BATCH_SIZE = 15;
+  const BATCH_COOLDOWN_MS = 4500;
+  const RETRY_DELAY_MS = 2500;
+  const MAX_CONSECUTIVE_ERRORS = 3;
+
   if (location.hostname !== 'maimaidx-eng.com') {
     if (confirm('maimai DX NET에서 실행해야 합니다. 친구 목록 페이지로 이동할까요?')) {
       location.href = BASE_URL;
@@ -17,13 +26,118 @@
   }
 
   let stopped = false;
+  let running = false;
+  let deleting = false;
+  let activeController = null;
+  let sleepTimer = null;
+  let sleepResolver = null;
   let friends = [];
+  let friendMap = new Map();
+  let totalPages = 1;
+  let loadedPage = 0;
+  let reqCount = 0;
   let sortBy = 'act';
   let sortDir = 'desc';
   let query = '';
   let hideSpecial = false;
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = (ms) => new Promise((resolve) => {
+    if (ms <= 0 || stopped) {
+      resolve();
+      return;
+    }
+    sleepResolver = resolve;
+    sleepTimer = setTimeout(() => {
+      sleepTimer = null;
+      sleepResolver = null;
+      resolve();
+    }, ms);
+  });
+
+  const cancelPendingSleep = () => {
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    if (sleepResolver) {
+      const r = sleepResolver;
+      sleepResolver = null;
+      r();
+    }
+  };
+
+  const jitter = (base, spread) => base + Math.floor(Math.random() * spread);
+
+  const loadCache = () => {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return {};
+      const now = Date.now();
+      const valid = {};
+      for (const [idx, entry] of Object.entries(parsed)) {
+        if (entry && typeof entry.cachedAt === 'number' && now - entry.cachedAt < CACHE_TTL_MS) {
+          valid[idx] = entry;
+        }
+      }
+      return valid;
+    } catch {
+      return {};
+    }
+  };
+
+  const saveCache = (cacheObj) => {
+    try {
+      const now = Date.now();
+      const valid = {};
+      for (const [idx, entry] of Object.entries(cacheObj)) {
+        if (entry && typeof entry.cachedAt === 'number' && now - entry.cachedAt < CACHE_TTL_MS) {
+          valid[idx] = entry;
+        }
+      }
+      localStorage.setItem(CACHE_KEY, JSON.stringify(valid));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  };
+
+  const clearCache = () => {
+    try {
+      localStorage.removeItem(CACHE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  let cache = loadCache();
+
+  const detectError = (res, html) => {
+    if (res.status === 429) {
+      return { type: 'rate_limit', code: '429' };
+    }
+    const match = String(html || '').match(/ERROR\s*CODE\s*[:：]?\s*(\d+)/i);
+    const code = match ? match[1] : '';
+    if (code === '200001' || /too many access/i.test(html || '')) {
+      return { type: 'rate_limit', code: code || '200001' };
+    }
+    const finalUrl = res.url || '';
+    let foreignHost = false;
+    if (finalUrl) {
+      try {
+        foreignHost = new URL(finalUrl, location.href).hostname !== 'maimaidx-eng.com';
+      } catch {
+        foreignHost = false;
+      }
+    }
+    if (finalUrl.includes('common_auth') || foreignHost) {
+      return { type: 'auth', code };
+    }
+    if (finalUrl.includes('/error/') || code || !res.ok) {
+      return { type: 'error', code: code || String(res.status) };
+    }
+    return null;
+  };
   const esc = (str) =>
     String(str ?? '').replace(/[&<>"']/g, (ch) => ({
       '&': '&amp;',
@@ -47,6 +161,8 @@
   root.id = 'mm-fm';
   root.__stop = () => {
     stopped = true;
+    activeController?.abort();
+    cancelPendingSleep();
   };
 
   root.innerHTML = `
@@ -147,6 +263,16 @@
         align-items: center;
         gap: 8px;
       }
+      #mm-fm .st.warn {
+        background: #fef2f2;
+        color: #b91c1c;
+        border-bottom-color: #fecaca;
+      }
+      #mm-fm .st-actions {
+        display: flex;
+        gap: 6px;
+        flex-shrink: 0;
+      }
       #mm-fm .st button {
         border: 1px solid #93c5fd;
         background: #fff;
@@ -155,6 +281,10 @@
         padding: 2px 8px;
         font-size: 11px;
         cursor: pointer;
+      }
+      #mm-fm .st.warn button {
+        border-color: #fca5a5;
+        color: #b91c1c;
       }
       #mm-fm .ls {
         overflow: auto;
@@ -248,9 +378,13 @@
         <input id="mm-q" type="text" placeholder="이름 검색...">
         <label><input id="mm-h" type="checkbox">★/RIVAL 제외</label>
       </div>
-      <div class="st">
+      <div class="st" id="mm-st">
         <span id="mm-s">친구 목록 불러오는 중...</span>
-        <button id="mm-p">중지</button>
+        <span class="st-actions">
+          <button id="mm-c" style="display:none">이어서 조회</button>
+          <button id="mm-f" style="display:none">새로고침</button>
+          <button id="mm-p">중지</button>
+        </span>
       </div>
       <div class="ls" id="mm-l"></div>
     </div>
@@ -258,20 +392,34 @@
   document.body.appendChild(root);
 
   const $ = (id) => root.querySelector(`#${id}`);
+  const statusBarEl = $('mm-st');
   const statusEl = $('mm-s');
+  const resumeBtn = $('mm-c');
+  const refreshBtn = $('mm-f');
   const stopBtn = $('mm-p');
   const listEl = $('mm-l');
   const actBtn = $('mm-a');
   const rateBtn = $('mm-r');
 
+  const setStatus = (text, { warn = false, showStop = false, showResume = false, showRefresh = false } = {}) => {
+    statusEl.textContent = text;
+    statusBarEl.className = warn ? 'st warn' : 'st';
+    stopBtn.style.display = showStop ? '' : 'none';
+    resumeBtn.style.display = showResume ? '' : 'none';
+    refreshBtn.style.display = showRefresh ? '' : 'none';
+  };
+
   $('mm-x').onclick = () => {
     stopped = true;
+    activeController?.abort();
+    cancelPendingSleep();
     root.remove();
   };
   stopBtn.onclick = () => {
     stopped = true;
+    activeController?.abort();
+    cancelPendingSleep();
     stopBtn.style.display = 'none';
-    statusEl.textContent += ' (중지됨)';
   };
 
   const updateSortButtons = () => {
@@ -303,6 +451,7 @@
   };
 
   const render = () => {
+    const prevScroll = listEl.scrollTop;
     const filtered = friends
       .filter((f) => (!hideSpecial || (!f.fav && !f.riv)) && (!query || f.name.toLowerCase().includes(query)))
       .sort((a, b) => {
@@ -349,6 +498,7 @@
         `;
       })
       .join('');
+    listEl.scrollTop = prevScroll;
   };
 
   listEl.onclick = async (e) => {
@@ -365,12 +515,31 @@
 
     btn.disabled = true;
     btn.textContent = '삭제중...';
+    deleting = true;
+
+    const haltOnRateLimit = () => {
+      stopped = true;
+      activeController?.abort();
+      cancelPendingSleep();
+      setStatus(
+        '접속 제한(ERROR CODE: 200001) 감지 — 즉시 중단했습니다. 5~15분 후 \'이어서 조회\'를 눌러주세요.',
+        { warn: true, showResume: true, showRefresh: true }
+      );
+    };
 
     try {
       const detailUrl = `${BASE_URL}friendDetail/?idx=${encodeURIComponent(f.idx)}`;
       const res1 = await fetch(detailUrl, { credentials: 'same-origin', cache: 'no-store' });
       const html1 = await res1.text();
-      if (res1.url.includes('/error/') || /ERROR CODE/i.test(html1)) {
+      const err1 = detectError(res1, html1);
+      if (err1) {
+        if (err1.type === 'rate_limit') {
+          haltOnRateLimit();
+          throw new Error(`접속 제한(ERROR CODE: ${err1.code})이 발생했습니다. 잠시 후 다시 시도해주세요.`);
+        }
+        if (err1.type === 'auth') {
+          throw new Error('로그인이 필요하거나 세션이 만료되었습니다.');
+        }
         throw new Error('세션 만료 또는 상세 페이지 오류');
       }
 
@@ -397,7 +566,15 @@
       };
 
       let result = await postForm(form1);
-      if (result.res.url.includes('/error/') || /ERROR CODE/i.test(result.html)) {
+      const errPost1 = detectError(result.res, result.html);
+      if (errPost1) {
+        if (errPost1.type === 'rate_limit') {
+          haltOnRateLimit();
+          throw new Error(`접속 제한(ERROR CODE: ${errPost1.code})이 발생했습니다. 잠시 후 다시 시도해주세요.`);
+        }
+        if (errPost1.type === 'auth') {
+          throw new Error('로그인이 필요하거나 세션이 만료되었습니다.');
+        }
         throw new Error('삭제 요청 거부 (ERROR CODE)');
       }
 
@@ -409,11 +586,22 @@
           throw new Error('삭제가 처리되지 않았습니다.');
         }
         result = await postForm(form2);
-        if (result.res.url.includes('/error/') || /ERROR CODE/i.test(result.html)) {
+        const errPost2 = detectError(result.res, result.html);
+        if (errPost2) {
+          if (errPost2.type === 'rate_limit') {
+            haltOnRateLimit();
+            throw new Error(`접속 제한(ERROR CODE: ${errPost2.code})이 발생했습니다. 잠시 후 다시 시도해주세요.`);
+          }
+          if (errPost2.type === 'auth') {
+            throw new Error('로그인이 필요하거나 세션이 만료되었습니다.');
+          }
           throw new Error('삭제 확인 요청 거부 (ERROR CODE)');
         }
       }
 
+      delete cache[f.idx];
+      saveCache(cache);
+      friendMap.delete(f.idx);
       friends = friends.filter((x) => x.idx !== f.idx);
       statusEl.textContent = `총 ${friends.length}명 (삭제 완료: ${f.name})`;
       render();
@@ -421,6 +609,8 @@
       alert(`삭제 실패: ${err.message}`);
       btn.disabled = false;
       btn.textContent = '삭제';
+    } finally {
+      deleting = false;
     }
   };
 
@@ -446,106 +636,307 @@
     return items;
   };
 
-  (async () => {
+  const applyCacheToFriend = (f) => {
+    const entry = cache[f.idx];
+    if (entry && typeof entry.cachedAt === 'number' && Date.now() - entry.cachedAt < CACHE_TTL_MS) {
+      f.ts = entry.ts;
+      f.date = entry.date;
+      f.text = entry.text;
+      f.loaded = true;
+      f.err = false;
+      f.cached = true;
+    }
+  };
+
+  const countDone = () => friends.filter((f) => f.loaded && !f.err).length;
+
+  const waitBeforeRequest = async (delayMs, progressLabel) => {
+    while (deleting && !stopped) {
+      await sleep(200);
+    }
+    if (stopped) return;
+    if (reqCount > 0 && reqCount % BATCH_SIZE === 0) {
+      const prefix = progressLabel ? `${progressLabel} — ` : '';
+      setStatus(`${prefix}요청 제한 방지 대기 중... (4.5초)`, { showStop: true });
+      await sleep(BATCH_COOLDOWN_MS);
+    } else if (delayMs > 0) {
+      await sleep(delayMs);
+    }
+  };
+
+  const runFetch = async ({ forceRefresh = false } = {}) => {
+    if (running) return;
+    running = true;
+    stopped = false;
+    activeController = new AbortController();
+    let haltedByError = false;
+
+    if (forceRefresh) {
+      clearCache();
+      cache = {};
+      friendMap = new Map();
+      friends = [];
+      loadedPage = 0;
+      totalPages = 1;
+    }
+
     try {
-      const map = new Map();
-      const res0 = await fetch(BASE_URL, { credentials: 'same-origin', cache: 'no-store' });
-      const html0 = await res0.text();
-      if (res0.url.includes('/error/') || res0.url.includes('common_auth') || /ERROR CODE/i.test(html0)) {
-        statusEl.textContent = '로그인이 필요하거나 세션이 만료되었습니다.';
-        stopBtn.style.display = 'none';
+      // Phase 1: Friend list pagination
+      if (loadedPage < totalPages) {
+        if (loadedPage === 0) {
+          setStatus('친구 목록 불러오는 중...', { showStop: true });
+          let doc0 = null;
+          const canReuseDom =
+            !forceRefresh &&
+            location.pathname === '/maimai-mobile/friend/' &&
+            !location.search &&
+            !document.body?.textContent?.includes('ERROR CODE') &&
+            !!document.querySelector('.see_through_block, form[action*="/friend/pages/"]');
+
+          if (canReuseDom) {
+            doc0 = document;
+          } else {
+            const res0 = await fetch(BASE_URL, {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: activeController.signal,
+            });
+            reqCount++;
+            const html0 = await res0.text();
+            const err0 = detectError(res0, html0);
+            if (err0) {
+              haltedByError = true;
+              stopped = true;
+              if (err0.type === 'rate_limit') {
+                setStatus(
+                  `접속 제한(ERROR CODE: ${err0.code}) 감지 — 즉시 중단했습니다. 5~15분 후 '이어서 조회'를 눌러주세요.`,
+                  { warn: true, showResume: true, showRefresh: true }
+                );
+              } else if (err0.type === 'auth') {
+                setStatus('로그인이 필요하거나 세션이 만료되었습니다. 다시 로그인 후 실행해주세요.', { warn: true });
+              } else {
+                setStatus(`친구 목록 조회 오류 (CODE: ${err0.code})`, { warn: true, showResume: true, showRefresh: true });
+              }
+              return;
+            }
+            doc0 = new DOMParser().parseFromString(html0, 'text/html');
+          }
+
+          const pager = doc0.querySelector('form[action*="/friend/pages/"]');
+          totalPages = pager ? (parseInt((pager.textContent.match(/\/\s*(\d+)/) || [])[1], 10) || 1) : 1;
+
+          parseFriendList(doc0).forEach((f) => {
+            if (!forceRefresh) applyCacheToFriend(f);
+            friendMap.set(f.idx, f);
+          });
+          friends = [...friendMap.values()];
+          loadedPage = 1;
+          setStatus(`친구 목록 불러오는 중... (1/${totalPages} 페이지, ${friends.length}명)`, { showStop: true });
+          render();
+        }
+
+        for (let p = loadedPage + 1; p <= totalPages && !stopped; p++) {
+          await waitBeforeRequest(jitter(LIST_PAGE_DELAY_MS, 250), `친구 목록 (${loadedPage}/${totalPages} 페이지)`);
+          if (stopped) break;
+
+          const resP = await fetch(`${BASE_URL}pages/?idx=${p}`, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            signal: activeController.signal,
+          });
+          reqCount++;
+          const htmlP = await resP.text();
+          const errP = detectError(resP, htmlP);
+          if (errP) {
+            haltedByError = true;
+            stopped = true;
+            if (errP.type === 'rate_limit') {
+              setStatus(
+                `접속 제한(ERROR CODE: ${errP.code}) 감지 — 즉시 중단했습니다. 5~15분 후 '이어서 조회'를 눌러주세요. (목록 ${loadedPage}/${totalPages} 페이지)`,
+                { warn: true, showResume: true, showRefresh: true }
+              );
+            } else if (errP.type === 'auth') {
+              setStatus('로그인이 필요하거나 세션이 만료되었습니다. 다시 로그인 후 실행해주세요.', { warn: true });
+            } else {
+              setStatus(`친구 목록 조회 오류 (CODE: ${errP.code}) — (목록 ${loadedPage}/${totalPages} 페이지)`, {
+                warn: true,
+                showResume: true,
+                showRefresh: true,
+              });
+            }
+            return;
+          }
+
+          const docP = new DOMParser().parseFromString(htmlP, 'text/html');
+          parseFriendList(docP).forEach((f) => {
+            if (!friendMap.has(f.idx)) {
+              if (!forceRefresh) applyCacheToFriend(f);
+              friendMap.set(f.idx, f);
+            }
+          });
+          friends = [...friendMap.values()];
+          loadedPage = p;
+          setStatus(`친구 목록 불러오는 중... (${p}/${totalPages} 페이지, ${friends.length}명)`, { showStop: true });
+          render();
+        }
+      }
+
+      if (stopped) {
+        if (!haltedByError) {
+          setStatus(`중지됨 (${countDone()}/${friends.length}명 완료)`, { showResume: true, showRefresh: true });
+        }
         return;
       }
 
-      const doc0 = new DOMParser().parseFromString(html0, 'text/html');
-      const pager = doc0.querySelector('form[action*="/friend/pages/"]');
-      const totalPages = pager ? (parseInt((pager.textContent.match(/\/\s*(\d+)/) || [])[1], 10) || 1) : 1;
+      // Phase 2: Sequential friend detail fetching (concurrency = 1)
+      let consecutiveErrors = 0;
 
-      parseFriendList(doc0).forEach((f) => map.set(f.idx, f));
-      friends = [...map.values()];
-      statusEl.textContent = `친구 목록 불러오는 중... (1/${totalPages} 페이지, ${friends.length}명)`;
-      render();
+      for (const f of friends) {
+        if (stopped) break;
+        if (f.loaded && !f.err) continue;
 
-      for (let p = 2; p <= totalPages && !stopped; p++) {
-        await sleep(100);
-        const resP = await fetch(`${BASE_URL}pages/?idx=${p}`, { credentials: 'same-origin', cache: 'no-store' });
-        const docP = new DOMParser().parseFromString(await resP.text(), 'text/html');
-        parseFriendList(docP).forEach((f) => {
-          if (!map.has(f.idx)) map.set(f.idx, f);
-        });
-        friends = [...map.values()];
-        statusEl.textContent = `친구 목록 불러오는 중... (${p}/${totalPages} 페이지, ${friends.length}명)`;
+        await waitBeforeRequest(
+          reqCount > 0 ? jitter(DETAIL_DELAY_MS, 300) : 0,
+          `활동 기록 조회 중... (${countDone()}/${friends.length}명)`
+        );
+        if (stopped) break;
+
+        let ok = false;
+        for (let attempt = 0; attempt < 2 && !ok && !stopped; attempt++) {
+          try {
+            const resD = await fetch(`${BASE_URL}friendDetail/?idx=${encodeURIComponent(f.idx)}`, {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: activeController.signal,
+            });
+            reqCount++;
+            const htmlD = await resD.text();
+            const errD = detectError(resD, htmlD);
+            if (errD) {
+              if (errD.type === 'rate_limit') {
+                haltedByError = true;
+                stopped = true;
+                setStatus(
+                  `접속 제한(ERROR CODE: ${errD.code}) 감지 — 즉시 중단했습니다. 5~15분 후 '이어서 조회'를 눌러주세요. (${countDone()}/${friends.length}명 완료)`,
+                  { warn: true, showResume: true, showRefresh: true }
+                );
+                render();
+                return;
+              }
+              if (errD.type === 'auth') {
+                haltedByError = true;
+                stopped = true;
+                setStatus('로그인이 필요하거나 세션이 만료되었습니다. 다시 로그인 후 실행해주세요.', { warn: true });
+                render();
+                return;
+              }
+              throw new Error(`Detail error (${errD.code})`);
+            }
+
+            const docD = new DOMParser().parseFromString(htmlD, 'text/html');
+            if (!docD.querySelector('.name_block')) throw new Error('Invalid detail page');
+
+            let bestTs = 0;
+            let bestDate = '';
+            let bestText = '';
+
+            docD.querySelectorAll('.town_block .p_10.t_l').forEach((row) => {
+              const raw = (row.querySelector('.f_11.blue')?.textContent || row.textContent || '').trim();
+              const m = raw.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})/);
+              if (!m) return;
+              const ts = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 9, +m[5]);
+              if (ts > bestTs) {
+                bestTs = ts;
+                bestDate = `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')} ${m[4].padStart(2, '0')}:${m[5]}`;
+                bestText = (row.querySelector('.f_13')?.textContent || '').replace(/\s+/g, ' ').trim();
+              }
+            });
+
+            f.ts = bestTs;
+            f.date = bestDate;
+            f.text = bestText;
+            f.loaded = true;
+            f.err = false;
+            cache[f.idx] = { ts: bestTs, date: bestDate, text: bestText, cachedAt: Date.now() };
+            saveCache(cache);
+            consecutiveErrors = 0;
+            ok = true;
+          } catch (err) {
+            if (stopped || err?.name === 'AbortError') break;
+            if (attempt === 0) await sleep(RETRY_DELAY_MS);
+          }
+        }
+
+        if (!ok && !stopped) {
+          f.err = true;
+          f.loaded = true;
+          consecutiveErrors++;
+          if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            haltedByError = true;
+            stopped = true;
+            setStatus(
+              `연속 오류가 발생해 조회를 중단했습니다. 잠시 후 '이어서 조회'를 눌러주세요. (${countDone()}/${friends.length}명 완료)`,
+              { warn: true, showResume: true, showRefresh: true }
+            );
+            render();
+            return;
+          }
+        }
+
+        if (!stopped) {
+          setStatus(`활동 기록 조회 중... (${countDone()}/${friends.length}명)`, { showStop: true });
+        }
         render();
       }
 
-      const queue = [...friends];
-      let done = 0;
-      let cursor = 0;
-
-      const worker = async () => {
-        while (!stopped) {
-          const i = cursor++;
-          if (i >= queue.length) break;
-          const f = queue[i];
-          let ok = false;
-
-          for (let attempt = 0; attempt < 2 && !ok && !stopped; attempt++) {
-            try {
-              const resD = await fetch(`${BASE_URL}friendDetail/?idx=${encodeURIComponent(f.idx)}`, {
-                credentials: 'same-origin',
-                cache: 'no-store',
-              });
-              const htmlD = await resD.text();
-              if (resD.url.includes('/error/') || /ERROR CODE/i.test(htmlD)) throw new Error('Detail error');
-
-              const docD = new DOMParser().parseFromString(htmlD, 'text/html');
-              if (!docD.querySelector('.name_block')) throw new Error('Invalid detail page');
-
-              let bestTs = 0;
-              let bestDate = '';
-              let bestText = '';
-
-              docD.querySelectorAll('.town_block .p_10.t_l').forEach((row) => {
-                const raw = (row.querySelector('.f_11.blue')?.textContent || row.textContent || '').trim();
-                const m = raw.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})/);
-                if (!m) return;
-                const ts = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 9, +m[5]);
-                if (ts > bestTs) {
-                  bestTs = ts;
-                  bestDate = `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')} ${m[4].padStart(2, '0')}:${m[5]}`;
-                  bestText = (row.querySelector('.f_13')?.textContent || '').replace(/\s+/g, ' ').trim();
-                }
-              });
-
-              f.ts = bestTs;
-              f.date = bestDate;
-              f.text = bestText;
-              f.loaded = true;
-              ok = true;
-            } catch {
-              if (attempt === 0) await sleep(600);
-            }
-          }
-
-          if (!ok && !stopped) {
-            f.err = true;
-            f.loaded = true;
-          }
-
-          done++;
-          statusEl.textContent = `활동 기록 조회 중... (${done}/${queue.length}명)`;
-          if (done % 4 === 0 || done === queue.length) render();
-          await sleep(120);
+      if (!haltedByError) {
+        const remaining = friends.filter((f) => !f.loaded || f.err).length;
+        if (stopped) {
+          setStatus(`중지됨 (${countDone()}/${friends.length}명 완료)`, {
+            showResume: remaining > 0 || loadedPage < totalPages,
+            showRefresh: true,
+          });
+        } else {
+          const failedCount = friends.filter((f) => f.err).length;
+          const summary = failedCount > 0
+            ? `완료! 총 ${friends.length}명 (실패 ${failedCount}명)`
+            : `완료! 총 ${friends.length}명`;
+          setStatus(summary, {
+            showResume: remaining > 0,
+            showRefresh: true,
+          });
         }
-      };
-
-      await Promise.all([worker(), worker(), worker()]);
-      stopBtn.style.display = 'none';
-      if (!stopped) statusEl.textContent = `완료! 총 ${friends.length}명`;
+      }
       render();
     } catch (err) {
-      statusEl.textContent = `오류: ${err.message}`;
-      stopBtn.style.display = 'none';
+      if (err?.name === 'AbortError' || stopped) {
+        if (!haltedByError) {
+          const remaining = friends.filter((f) => !f.loaded || f.err).length;
+          setStatus(`중지됨 (${countDone()}/${friends.length}명 완료)`, {
+            showResume: remaining > 0 || loadedPage < totalPages,
+            showRefresh: true,
+          });
+        }
+      } else {
+        setStatus(`오류: ${err.message}`, { warn: true, showResume: true, showRefresh: true });
+      }
+    } finally {
+      running = false;
+      activeController = null;
+      cancelPendingSleep();
     }
-  })();
+  };
+
+  resumeBtn.onclick = () => {
+    runFetch({ forceRefresh: false });
+  };
+
+  refreshBtn.onclick = () => {
+    if (friends.length >= 25 && !confirm(`저장된 캐시를 지우고 ${friends.length}명을 처음부터 다시 조회할까요?`)) {
+      return;
+    }
+    runFetch({ forceRefresh: true });
+  };
+
+  runFetch({ forceRefresh: false });
 })();
