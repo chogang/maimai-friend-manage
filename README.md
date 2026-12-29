@@ -20,7 +20,7 @@ maimai DX NET(`maimaidx-eng.com`) 로그인 세션에서 전체 친구의 최근
 브라우저 북마크바에서 **새 북마크 추가**를 누르고, URL 칸에 아래 코드를 그대로 붙여넣으세요.
 
 ```javascript
-javascript:void((s=>{s.src='https://cdn.jsdelivr.net/gh/chogang/maimai-friend-manage@main/friend-manager.js?t='+Date.now();s.onerror=()=>alert('스크립트를 불러오지 못했습니다.');document.head.appendChild(s)})(document.createElement('script')))
+javascript:void((s=>{s.src='https://chogang.github.io/maimai-friend-manage/friend-manager.js?t='+Date.now();s.onerror=()=>alert('스크립트를 불러오지 못했습니다.');document.head.appendChild(s)})(document.createElement('script')))
 ```
 
 ## 사용 방법
@@ -31,5 +31,5 @@ javascript:void((s=>{s.src='https://cdn.jsdelivr.net/gh/chogang/maimai-friend-ma
 
 ## 참고
 
-- `friend-manager.js`가 `main` 브랜치에 푸시되면 GitHub Actions가 jsDelivr 캐시를 자동으로 퍼지합니다. 수동으로 즉시 갱신하려면 `https://purge.jsdelivr.net/gh/chogang/maimai-friend-manage@main/friend-manager.js`에 접속하거나 `@main` 대신 특정 커밋 해시/태그(`@v1.0.0` 등)를 지정하세요.
+- `friend-manager.js`는 GitHub Pages(`main` 브랜치)를 통해 배포되며, 저장소에 푸시하면 보통 1분 이내에 자동 반영됩니다.
 - 이미 `ERROR CODE: 200001`로 접속이 잠긴 상태라면 브라우저에서 5~15분 정도 기다렸다가 `이어서 조회`를 눌러 남은 친구만 마저 불러올 수 있습니다.
